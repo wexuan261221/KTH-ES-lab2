@@ -10,8 +10,9 @@
  #include "task.h"
  #include "queue.h"
  #include "semphr.h"
- #include "bsp.h"
- #include "hardware/clocks.h"
+#include "bsp.h"
+#include "hardware/clocks.h"
+#include "pico/time.h"
  
  /* ---------------- Configuration ---------------- */
  
@@ -54,8 +55,8 @@
  static QueueHandle_t xQueueBrakePedal;      /* bool */
 
  /* ---------------- [新增] Semaphore for overload detection ---------------- */
- static SemaphoreHandle_t xSemOK;
- static bool overload_active = false;   // 用于记录当前是否过载状态
+static SemaphoreHandle_t xSemOK;
+static volatile bool overload_active = false;   // 用于记录当前是否过载状态
  
  /* ---------------- Provided (do not modify) ---------------- */
  
@@ -107,6 +108,16 @@
      led_reg = (1u << idx);
      BSP_ShiftRegWriteAll((uint8_t*)&led_reg);
  }
+
+static inline void set_all_leds(bool on)
+{
+    BSP_SetLED(LED_RED,    on);
+    BSP_SetLED(LED_YELLOW, on);
+    BSP_SetLED(LED_GREEN,  on);
+
+    uint32_t all24 = on ? 0x00FFFFFFu : 0x00000000u; /* 24 个红 LED 全亮/全灭 */
+    BSP_ShiftRegWriteAll((uint8_t*)&all24);
+}
  
  /* ultra-simple PID (as per assignment’s “very simple” guidance) */
  static uint16_t calc_throttle_with_PID(uint16_t target_velocity, uint16_t velocity)
@@ -166,9 +177,11 @@
          (void)xQueueOverwrite(xQueueBrakePedal,    &brake);
          (void)xQueueOverwrite(xQueueCruiseControl, &cruiseEnabled);
  
-         /* LEDs owned by Button for Gas/Brake */
-         BSP_SetLED(LED_GREEN, gas);
-         BSP_SetLED(LED_RED,   brake);
+        /* LEDs owned by Button for Gas/Brake (过载时不改写) */
+        if (!overload_active) {
+            BSP_SetLED(LED_GREEN, gas);
+            BSP_SetLED(LED_RED,   brake);
+        }
  
          vTaskDelayUntil(&xLastWakeTime, xPeriod);
      }
@@ -207,8 +220,10 @@
  
          (void)xQueueOverwrite(xQueueThrottle, &throttle);
  
-         /* Yellow LED owned by Control Law */
-         BSP_SetLED(LED_YELLOW, cruise);
+        /* Yellow LED owned by Control Law (过载时不改写) */
+        if (!overload_active) {
+            BSP_SetLED(LED_YELLOW, cruise);
+        }
  
          vTaskDelayUntil(&xLastWakeTime, xPeriod);
      }
@@ -284,7 +299,9 @@
          snprintf(dsp, sizeof(dsp), "%02u%02u", throttle, (uint16_t)(velocity / 10U));
          BSP_7SegDispString(dsp);
  
-         write_position(position);
+        if (!overload_active) {
+            write_position(position);
+        }
  
          vTaskDelayUntil(&xLastWakeTime, xPeriod);
      }
@@ -316,19 +333,17 @@
  
      for (;;) {
          if (xSemaphoreTake(xSemOK, xTimeout) == pdTRUE) {
-             if (overload_active) {
-                 overload_active = false;
-                 printf("System recovered.\n");
-                 BSP_SetLED(LED_RED, false);
-                 BSP_SetLED(LED_YELLOW, false);
-                 BSP_SetLED(LED_GREEN, false);
-             }
+            if (overload_active) {
+                overload_active = false;
+                printf("System recovered.\n");
+                set_all_leds(false);
+            }
          } else {
-             overload_active = true;
-             printf("System Overload detected!\n");
-             BSP_SetLED(LED_RED, true);
-             BSP_SetLED(LED_YELLOW, true);
-             BSP_SetLED(LED_GREEN, true);
+            if (!overload_active) {
+                overload_active = true;
+                printf("System Overload detected!\n");
+            }
+            set_all_leds(true);
          }
      }
  }
@@ -399,9 +414,9 @@
      xTaskCreate(vDisplayTask, "Display", 512, T(PERIOD_DISPLAY_MS), 2, &xDisplay_handle);  /* 500 ms */
 
      // [新增] 三个任务
-     xTaskCreate(vOverloadDetectionTask, "Overload", 512, NULL, 6, &xOverload_handle);
-     xTaskCreate(vWatchdogTask,          "Watchdog", 512, NULL, 7, &xWatchdog_handle);
-     xTaskCreate(vExtraLoadTask,         "ExtraLoad",512, NULL, 8, &xExtraLoad_handle);
+    xTaskCreate(vOverloadDetectionTask, "Overload", 512, NULL, tskIDLE_PRIORITY, &xOverload_handle);
+    xTaskCreate(vWatchdogTask,          "Watchdog", 512, NULL, 7,                 &xWatchdog_handle);
+    xTaskCreate(vExtraLoadTask,         "ExtraLoad",512, NULL, 1,                 &xExtraLoad_handle);
  
      vTaskStartScheduler();
  
